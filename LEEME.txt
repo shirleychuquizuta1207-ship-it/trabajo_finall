@@ -1,0 +1,4 @@
+SHIRLEY CHUQUIZUTA POQUIOMA
+Extrae el ZIP. Copia index.qmd y la carpeta datos directamente en trabajo_final1.
+Abre index.qmd en RStudio. En Console ejecuta: install.packages(c("readxl","knitr","rmarkdown"))
+Pulsa Render. Debe producir index.html y modelos.csv. Conserva los datos y el archivo fuente al publicar.

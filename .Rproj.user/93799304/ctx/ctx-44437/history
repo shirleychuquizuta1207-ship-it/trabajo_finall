@@ -1,0 +1,2 @@
+getwd()
+install.packages(c("readxl", "knitr", "rmarkdown"))

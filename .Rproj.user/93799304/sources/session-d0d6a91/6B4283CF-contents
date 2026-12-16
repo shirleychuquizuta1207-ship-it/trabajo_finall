@@ -1,0 +1,266 @@
+---
+title: "Medición de tusas de maíz con modelos YOLO"
+author: "Shirley Chuquizuta Poquioma"
+lang: es
+format:
+  html:
+    toc: true
+    toc-title: "Contenido"
+    code-copy: true
+    theme: default
+    fig-align: center
+    toc-expand: true
+    toc-depth: 2
+    toc-location: left
+    number-sections: true
+    embed-resources: true
+    code-fold: false
+execute:
+  warning: true
+  message: false
+  echo: true
+editor_options:
+  chunk_output_type: console
+---
+
+<style>
+#title-block-header {border-top: 6px solid #e5b64a; background:#123f36; color:white; padding:1.6rem; border-radius: 6px}
+#title-block-header .title {color:white; font-family:Georgia,serif}
+main h1,main h2 {color:#13594c}
+main h1 {font-size:1.85rem}
+main h2 {font-size:1.45rem}
+main blockquote {background:#eaf4ed;border-left:4px solid #196d55;padding:1rem;color:#103934}
+main div.sourceCode {background:#f1f6f4}
+main table {font-size:.84rem; font-variant-numeric:tabular-nums}
+main thead th {background:#174f44!important;color:white!important}
+.descarga {display:inline-block;color:white!important;background:#155849;padding:.6rem 1rem;border-radius:5px;text-decoration:none}
+</style>
+
+**UNTRM · Ingeniería Agrónoma · Programación**
+
+¿Qué modelo estima mejor las dimensiones de una tusa de maíz a partir de una fotografía? Comparo las predicciones de YOLOv8 y YOLOv11 con las mediciones tomadas con vernier. Cada versión combina cinco tamaños de red (n, s, m, l y x), tres repeticiones y cuatro duraciones de entrenamiento (20, 50, 100 y 150 épocas).
+
+# Lectura y preparación de datos {#datos}
+
+Cada Excel contiene las predicciones de una fotografía. Conservo las filas de la clase `husk` y tomo el alto de la imagen como largo de la tusa. Convierto las dos medidas del vernier de milímetros a centímetros antes de unir las tablas.
+
+```{r datos-iniciales, message=FALSE}
+# Ubicar los datos del profesor con rutas relativas al proyecto.
+rutas <- c("datos", "datos/datos", ".")
+ok <- file.exists(file.path(rutas, "medidas_reales.csv")) &
+      dir.exists(file.path(rutas, "predicciones"))
+if (!any(ok)) stop("Extrae datos.zip junto a index.qmd y conserva la carpeta datos.")
+ruta <- rutas[which(ok)[1]]
+if (!requireNamespace("readxl", quietly = TRUE))
+  stop("Instala readxl en la consola de RStudio y vuelve a pulsar Render.")
+archivos <- list.files(file.path(ruta, "predicciones"), pattern = "\\.xlsx$",
+                       full.names = TRUE, ignore.case = TRUE)
+archivos <- archivos[!startsWith(basename(archivos), "~$")]
+if (length(archivos) != 30) stop("Se esperaban 30 Excel y se encontraron ", length(archivos))
+pred <- do.call(rbind, lapply(archivos, readxl::read_excel))
+h <- as.data.frame(subset(pred, Objeto == "husk"))
+h$img <- sub("\\.jpg$", "", h$Imagen, ignore.case = TRUE)
+h$modelo <- sub("-_", "-", sub("^train_maiz_", "", h$Modelo))
+partes <- do.call(rbind, strsplit(h$modelo, "-", fixed = TRUE))
+h$version <- partes[, 1]
+h$tamano <- partes[, 2]
+h$repeticion <- as.integer(partes[, 3])
+h$epocas <- as.integer(partes[, 4])
+h$ancho_pred <- h[["Ancho (cm)"]]
+h$largo_pred <- h[["Alto (cm)"]]
+
+real <- subset(read.csv(file.path(ruta, "medidas_reales.csv")), tipo == "tusa")
+real$ancho <- real$ancho / 10
+real$largo <- real$largo / 10
+stopifnot(nrow(real) == 30, !anyDuplicated(real$img),
+          setequal(real$img, h$img), !anyDuplicated(h[c("img", "modelo")]),
+          length(unique(h$modelo)) == 120)
+base <- merge(h, real, by = "img")
+medidas <- c("ancho", "ancho_pred", "largo", "largo_pred")
+stopifnot(nrow(base) == nrow(h), all(is.finite(as.matrix(base[medidas]))))
+muestra <- base[order(base$modelo, base$img), c("img", "modelo", medidas)]
+knitr::kable(head(muestra, 5), digits = 3, row.names = FALSE,
+  col.names = c("Tusa", "Modelo", "Ancho real", "Ancho YOLO",
+                "Largo real", "Largo YOLO"), caption = "Tabla 1. Medidas en cm.")
+```
+
+De `r nrow(pred)` filas originales se conservaron **`r nrow(base)` detecciones de tusa**. Faltan `r 30*120-nrow(base)` de las 3600 combinaciones posibles. Una foto sin detección reduce la cobertura del modelo y queda fuera del cálculo del error.
+
+# Comparación de los 120 modelos {#modelos}
+
+Para cada modelo cuento las fotos detectadas (n). Calculo el R² de la regresión de la predicción sobre la medida real con intercepto. El RMSE mide la magnitud del error en cm y penaliza más los errores grandes. El sesgo es el promedio de las diferencias entre predicción y medida real. Un valor positivo indica sobreestimación.
+
+```{r metricas}
+medir <- function(d, variable) {
+  x <- d[[variable]]
+  y <- d[[paste0(variable, "_pred")]]
+  error <- y - x
+  c(r2 = summary(lm(y ~ x))$r.squared,
+    rmse = sqrt(mean(error^2)), sesgo = mean(error))
+}
+
+resumir <- function(d) {
+  a <- medir(d, "ancho")
+  l <- medir(d, "largo")
+  campos <- c("modelo", "version", "tamano", "repeticion", "epocas")
+  data.frame(d[1, campos], n = length(unique(d$img)),
+    r2_ancho = a[1], rmse_ancho = a[2], sesgo_ancho = a[3],
+    r2_largo = l[1], rmse_largo = l[2], sesgo_largo = l[3],
+    rmse_medio = mean(c(a[2], l[2])),
+    sesgo_abs = mean(abs(c(a[3], l[3]))),
+    r2_medio = mean(c(a[1], l[1])), row.names = NULL)
+}
+grupos <- split(base, base$modelo)
+tabla <- do.call(rbind, lapply(grupos, resumir))
+orden <- with(tabla, order(-n, rmse_medio, sesgo_abs, -r2_medio, modelo))
+ranking <- tabla[orden, ]
+ranking$puesto <- seq_len(nrow(ranking))
+write.csv(ranking, "modelos.csv", row.names = FALSE)
+enlace <- paste0("data:text/csv;charset=utf-8,",
+  URLencode(paste(readLines("modelos.csv"), collapse = "\r\n"), reserved = TRUE))
+cols <- c("modelo", "n", "r2_ancho", "rmse_ancho", "sesgo_ancho",
+          "r2_largo", "rmse_largo", "sesgo_largo", "rmse_medio")
+knitr::kable(head(ranking[cols], 10), digits = 4, row.names = FALSE,
+  col.names = c("Modelo","n","R² A","RMSE A","Sesgo A","R² L",
+                "RMSE L","Sesgo L","RMSE medio"),
+  caption = "Tabla 2. Diez primeros por cobertura y error. A = ancho, L = largo. RMSE y sesgo en cm.")
+```
+
+```{r descarga, results='asis'}
+cat('<a class="descarga" download="modelos.csv" href="', enlace,
+    '">Descargar las métricas de los 120 modelos (CSV)</a>', sep = "")
+```
+
+## ¿Cómo cambia el error con el entrenamiento?
+
+El gráfico muestra el promedio de los RMSE de ancho y largo para cada combinación de versión, tamaño y épocas, promediado entre sus tres repeticiones. Las celdas más oscuras representan un error mayor.
+
+```{r comparativo, fig.width=9, fig.height=4.3, dpi=145, fig.cap="Figura 1. RMSE medio en cm sobre las fotos detectadas por cada modelo."}
+tam <- c("n","s","m","l","x")
+ep <- c(20, 50, 100, 150)
+paleta <- colorRampPalette(c("#f7f3d9","#77bfa9","#064639"))(100)
+lim <- range(tabla$rmse_medio)
+op <- par(mfrow = c(1,2), mar = c(4,4,3,1))
+for (v in c("v8","v11")) {
+  d <- subset(tabla, version == v)
+  plot(0, type = "n", xlim = c(.5,4.5), ylim = c(.5,5.5),
+       axes = FALSE, xlab = "Épocas", ylab = "Tamaño de red",
+       main = paste0("YOLO", v))
+  axis(1, 1:4, ep, tick = FALSE)
+  axis(2, 5:1, tam, tick = FALSE, las = 1)
+  for (i in 1:5) for (j in 1:4) {
+    z <- mean(d$rmse_medio[d$tamano == tam[i] & d$epocas == ep[j]])
+    k <- 1 + round(99 * sqrt((z - lim[1]) / diff(lim)))
+    rect(j-.5, 6-i-.5, j+.5, 6-i+.5, col = paleta[k], border = "white")
+    text(j, 6-i, sprintf("%.3f", z), col = if(k > 68) "white" else "#103934")
+  }
+}
+par(op)
+```
+
+Más épocas no siempre redujeron el error. En YOLOv8 de tamaño s, el RMSE medio pasó de 0,512 cm a las 100 épocas a 1,058 cm a las 150. Ambas configuraciones detectaron las 30 tusas.
+
+# Selección del mejor modelo {#seleccion}
+
+**Criterio de selección.** Primero exijo 30 detecciones porque cada foto omitida requiere volver a medir a mano. Después minimizo el promedio de ambos RMSE para dar el mismo peso a un centímetro de error en cada dimensión. Si hay empate, prefiero el menor promedio de los sesgos absolutos y luego el mayor R² medio. Un R² alto puede coexistir con un error sistemático. Si todas las métricas coinciden, uso el primer identificador como representante.
+
+```{r ganador}
+completos <- subset(ranking, n == nrow(real))
+stopifnot(nrow(completos) > 0)
+ganador <- completos[1, ]
+empate <- subset(completos, rmse_medio == ganador$rmse_medio &
+                  sesgo_abs == ganador$sesgo_abs & r2_medio == ganador$r2_medio)
+minimo <- ranking[which.min(ranking$rmse_medio), ]
+g <- grupos[[ganador$modelo]]
+fmt <- function(x) formatC(x, format = "f", digits = 4, decimal.mark = ",")
+```
+
+> **Modelo elegido · `r ganador$modelo`**  
+> Detectó las 30 tusas y alcanzó un RMSE medio de **`r fmt(ganador$rmse_medio)` cm** entre los `r nrow(completos)` modelos con cobertura completa. Empataron `r paste(empate$modelo, collapse = ", ")`. La repetición 1 representa a las tres.
+
+Sin exigir cobertura completa, `r minimo$modelo` obtuvo el menor RMSE medio (`r fmt(minimo$rmse_medio)` cm), pero solo detectó `r minimo$n` tusas. Esa diferencia de `r fmt(ganador$rmse_medio - minimo$rmse_medio)` cm se calculó sobre muestras distintas.
+
+## Ancho de la tusa
+
+```{r ancho, fig.width=6.8, fig.height=5, dpi=145, fig.cap="Figura 2. Ancho de las 30 tusas. La línea discontinua representa la coincidencia exacta."}
+dispersion <- function(d, variable, titulo) {
+  x <- d[[variable]]
+  y <- d[[paste0(variable, "_pred")]]
+  ajuste <- lm(y ~ x)
+  b <- coef(ajuste)
+  ecuacion <- sprintf("y = %.4f x %+.4f     |     R² = %.4f",
+                      b[2], b[1], summary(ajuste)$r.squared)
+  lim <- range(x, y)
+  par(mar = c(4.5, 4.7, 4.8, 1.2), las = 1)
+  plot(x, y, type = "n", xlim = lim, ylim = lim, bty = "l",
+       xlab = paste(titulo, "real (cm)"), ylab = paste(titulo, "predicho (cm)"))
+  grid(col = "#dee7e3")
+  abline(0, 1, lty = 2, col = "#738783", lwd = 2)
+  abline(ajuste, col = "#bb511f", lwd = 2.5)
+  points(x, y, pch = 21, bg = "#096557", col = "white", cex = 1.4)
+  title(main = paste(titulo, "·", ganador$modelo), line = 2.8)
+  mtext(ecuacion, side = 3, line = 0.8, col = "#9c4216")
+}
+dispersion(g, "ancho", "Ancho")
+```
+
+## Largo de la tusa
+
+```{r largo, fig.width=6.8, fig.height=5, dpi=145, fig.cap="Figura 3. Largo de las 30 tusas. La recta naranja corresponde a la regresión lineal."}
+dispersion(g, "largo", "Largo")
+```
+
+En ambos gráficos, los puntos por encima de la línea discontinua indican sobreestimación y los que quedan debajo indican subestimación. El largo sigue más de cerca la recta de regresión, aunque sus predicciones suelen quedar por debajo de la medida real.
+
+# Comparación y conclusión {#conclusion}
+
+Comparo el ganador con **v11-m-1-100**, el modelo del artículo. Primero uso todas las detecciones de cada uno y después solo las fotos que ambos detectaron.
+
+```{r contraste}
+art <- subset(ranking, modelo == "v11-m-1-100")
+a <- grupos[[art$modelo]]
+comunes <- intersect(g$img, a$img)
+omitidas <- setdiff(real$img, a$img)
+ganador_comun <- resumir(g[g$img %in% comunes, ])
+ac <- resumir(a[a$img %in% comunes, ])
+valores <- function(fila) {
+  c(paste0(fila$n, "/30"), fmt(unlist(fila[cols[3:9]])))
+}
+comparacion <- data.frame(
+  Medida = c("Tusas detectadas","R² del ancho","RMSE del ancho (cm)",
+             "Sesgo del ancho (cm)","R² del largo","RMSE del largo (cm)",
+             "Sesgo del largo (cm)","RMSE medio (cm)"),
+  Ganador = valores(ganador), Articulo = valores(art))
+names(comparacion) <- c("Medida", ganador$modelo, art$modelo)
+knitr::kable(comparacion, align = "lrr",
+             caption = "Tabla 3. Resultados de cada modelo sobre sus detecciones.")
+```
+
+El modelo del artículo omitió `r paste(omitidas, collapse = ", ")`. En las **`r length(comunes)` fotos comunes**, el ganador tuvo menor RMSE en largo (`r fmt(ganador_comun$rmse_largo)` frente a `r fmt(ac$rmse_largo)` cm). En ancho, el modelo del artículo tuvo menor RMSE (`r fmt(ac$rmse_ancho)` frente a `r fmt(ganador_comun$rmse_ancho)` cm).
+
+## ¿Qué se repite en los datos?
+
+```{r repeticiones}
+config <- with(base, interaction(version, tamano, epocas, drop = TRUE))
+iguales <- function(d) {
+  series <- lapply(split(d, d$repeticion), function(z) {
+    z <- z[order(z$img), c("img","ancho_pred","largo_pred")]
+    rownames(z) <- NULL
+    z
+  })
+  length(series) == 3 && identical(series[[1]], series[[2]]) &&
+    identical(series[[1]], series[[3]])
+}
+coinciden <- vapply(split(base, config), iguales, logical(1))
+prom <- colMeans(tabla[cols[3:8]])
+```
+
+En `r sum(coinciden)` de las `r length(coinciden)` configuraciones, las tres repeticiones detectaron las mismas fotos y devolvieron exactamente las mismas medidas. Los archivos no permiten establecer la causa. Por eso, las tres repeticiones aportan la misma información para esta evaluación.
+
+## Conclusión
+
+Elegí **`r ganador$modelo`** porque midió las 30 tusas y redujo el error del largo frente al modelo del artículo, aunque este último fue más preciso en ancho. En los 120 modelos, el largo presentó mayor R² promedio (`r fmt(prom["r2_largo"])` frente a `r fmt(prom["r2_ancho"])`), mientras que el ancho tuvo menor RMSE absoluto (`r fmt(prom["rmse_ancho"])` frente a `r fmt(prom["rmse_largo"])` cm). En promedio se sobreestimó el ancho en `r fmt(prom["sesgo_ancho"])` cm y se subestimó el largo en `r fmt(abs(prom["sesgo_largo"]))` cm. La elección se limita a estas 30 fotografías. Para evaluar el desempeño en nuevas tusas se necesitaría otra muestra.
+
+---
+
+Fuente de datos · Práctica de Programación, UNTRM. Mediciones con vernier y predicciones YOLO para T101 a T130.
